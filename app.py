@@ -6,7 +6,7 @@ import numpy as np
 import pandas as pd
 import streamlit as st
 import torch
-from aeroflow_st.data import build_dataloaders
+from aeroflow_st.data import build_dataloaders,sha256_file
 from aeroflow_st.evaluate import outage_batch
 from aeroflow_st.pipeline import load_checkpoint,config_from_checkpoint,verify_data
 
@@ -52,11 +52,12 @@ file_name="evaluation.json" if protocol.startswith("Clean") else "evaluation_mat
 report_path=checkpoint.parent/file_name
 report=json.loads(report_path.read_text()) if report_path.exists() else None
 margin=None
-if report is not None and report["source"]==source:
+if report is not None and report["source"]==source and report.get("checkpoint_sha256")==sha256_file(checkpoint):
     margin=report["margins"].get(str(rate))
     if prob and margin is None and protocol.startswith("Clean"):
         margin=report.get("clean_margin")
 else:
+    report=None
     st.caption("No matching evaluation report yet. Window forecasts use trained weights; calibrated intervals and test-wide metrics require evaluation.")
 x,y,mask=ds[window]
 t=int(ds.starts[window])
@@ -106,11 +107,12 @@ for other in choices:
         md=json.loads(mp.read_text())
         rr=json.loads(rp.read_text())
         if (report is not None and rr["source"]==source and rr["alpha"]==report["alpha"]
-                and rr["seed"]==report["seed"] and md["data_metadata"]==ckpt["data_metadata"]):
+                and rr["seed"]==report["seed"] and md["data_metadata"]==ckpt["data_metadata"]
+                and rr.get("checkpoint_sha256")==sha256_file(other)):
             comparison.extend(rr["rows"])
 if comparison:
     results=pd.DataFrame(comparison)
-    st.line_chart(results.pivot_table(index="outage_rate",columns="model",values="overall_mae"),x_label="Outage fraction",y_label="Test MAE (mph)")
+    st.line_chart(results.pivot_table(index="outage_rate",columns="model",values="overall_mae"))
     current=results[np.isclose(results.outage_rate,rate)]
     columns=[c for c in ["model","overall_mae","overall_rmse","mae_15m","mae_30m","mae_60m",
                           "outage_only_overall_mae","overall_picp","overall_mpiw"] if c in current]

@@ -24,6 +24,7 @@ def test_alignment_and_timestamps():
 def test_chronological_splits():
     b=build_dataloaders(DataConfig(source="synthetic",synthetic_steps=500,synthetic_nodes=4))
     cuts=b.metadata["split_bounds"]
+    assert cuts==[0,350,375,400,500]
     for i,loader in enumerate([b.train,b.val,b.calibration,b.test]):
         ds=loader.dataset
         assert ds.starts[0]>=max(12,cuts[i])
@@ -99,3 +100,24 @@ def test_training_checkpoint_and_evaluation(tmp_path):
     assert (tmp_path/"evaluation.csv").is_file()
     model,ckpt,prob=load_checkpoint(path)
     assert prob and ckpt["data_metadata"]["source"]=="synthetic"
+
+def test_report_is_bound_to_checkpoint(tmp_path):
+    from aeroflow_st.data import sha256_file
+    d=DataConfig(source="synthetic",synthetic_steps=500,synthetic_nodes=4,batch_size=32)
+    path=train_run("persistence",d,TrainConfig(epochs=1),4,tmp_path,torch.device("cpu"))
+    report=evaluate_run(path,torch.device("cpu"),rates=(0.,))
+    assert report["checkpoint_sha256"]==sha256_file(path)
+
+def test_dashboard_loads_trained_forecast(tmp_path,monkeypatch):
+    from pathlib import Path
+    from streamlit.testing.v1 import AppTest
+    app=Path(__file__).resolve().parents[1]/"app.py"
+    d=DataConfig(source="synthetic",synthetic_steps=500,synthetic_nodes=4,batch_size=32)
+    dest=tmp_path/"runs"/"synthetic"/"aeroflow"/"seed-42"
+    path=train_run("aeroflow",d,TrainConfig(epochs=1),4,dest,torch.device("cpu"))
+    evaluate_run(path,torch.device("cpu"),rates=(0.,.3))
+    monkeypatch.chdir(tmp_path)
+    result=AppTest.from_file(str(app),default_timeout=30).run()
+    assert not result.exception
+    assert any("Window MAE"==m.label for m in result.metric)
+    assert any("Synthetic fixture" in w.value for w in result.warning)

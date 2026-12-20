@@ -6,7 +6,7 @@ from pathlib import Path
 import pandas as pd
 import torch
 from aeroflow_st.config import DataConfig,ModelConfig,TrainConfig
-from aeroflow_st.data import build_dataloaders,seed_everything
+from aeroflow_st.data import build_dataloaders,seed_everything,sha256_file
 from aeroflow_st.evaluate import compute_conformal_margin,evaluate_model
 from aeroflow_st.models import make_model
 from aeroflow_st.train import train_model
@@ -52,9 +52,12 @@ def train_run(name,dcfg,tcfg,channels,run_dir,device):
                 "state_dict":{k:v.detach().cpu() for k,v in model.state_dict().items()},
                 "parameters":params,"environment":{"python":platform.python_version(),"torch":str(torch.__version__),
                     "pandas":pd.__version__,"device":str(device)}}
-    torch.save(checkpoint,path/"model.pt")
+    temp=path/"model.pt.part"
+    torch.save(checkpoint,temp)
+    temp.replace(path/"model.pt")
     pd.DataFrame(history,columns=["epoch","train_loss","val_loss","lr","seconds"]).to_csv(path/"history.csv",index=False)
-    json_write(path/"metadata.json",{k:v for k,v in checkpoint.items() if k!="state_dict"})
+    json_write(path/"metadata.json",{**{k:v for k,v in checkpoint.items() if k!="state_dict"},
+                                    "checkpoint_sha256":sha256_file(path/"model.pt")})
     return path/"model.pt"
 
 def load_checkpoint(path,device="cpu"):
@@ -94,7 +97,7 @@ def evaluate_run(checkpoint,device,data_dir=None,batch_size=None,rates=(0.,.1,.2
         rows.append({"source":cfg.source,"model":ckpt["model_name"],"seed":seed,"outage_rate":rate,
                      "parameters":ckpt["parameters"],**metrics})
         print(f"{ckpt['model_name']} outage={rate:.0%} MAE={metrics['overall_mae']:.4f}",flush=True)
-    report={"source":cfg.source,"alpha":alpha,"calibration":"matched" if matched_calibration else "clean-transfer",
+    report={"checkpoint_sha256":sha256_file(checkpoint),"source":cfg.source,"alpha":alpha,"calibration":"matched" if matched_calibration else "clean-transfer",
             "seed":seed,"outage_seed":seed+20000,"clean_margin":clean_margin,"margins":margins,"rows":rows}
     # Keep clean-transfer and matched results distinct, so comparisons cannot silently mix protocols.
     name="evaluation_matched" if matched_calibration else "evaluation"

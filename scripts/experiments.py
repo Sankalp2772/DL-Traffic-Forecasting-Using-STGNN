@@ -7,7 +7,7 @@ import pandas as pd
 import torch
 from aeroflow_st.config import DataConfig,TrainConfig
 from aeroflow_st.models import MODEL_NAMES
-from aeroflow_st.pipeline import choose_device,train_run,evaluate_run,json_write
+from aeroflow_st.pipeline import choose_device,train_run,evaluate_run,json_write,load_checkpoint,data_settings
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
@@ -23,6 +23,7 @@ def main():
     p.add_argument("--outage-prob",type=float,default=.15)
     p.add_argument("--alpha",type=float,default=.1)
     p.add_argument("--matched-calibration",action="store_true")
+    p.add_argument("--resume",action="store_true",help="Reuse completed checkpoints with identical training configuration")
     p.add_argument("--synthetic-steps",type=int,default=1000)
     p.add_argument("--synthetic-nodes",type=int,default=8)
     p.add_argument("--device",choices=("auto","cuda","cpu"),default="auto")
@@ -37,7 +38,21 @@ def main():
             d=DataConfig(data_dir=a.data_dir,source=a.source,seed=seed,batch_size=a.batch_size,
                          outage_prob=a.outage_prob,synthetic_steps=a.synthetic_steps,synthetic_nodes=a.synthetic_nodes)
             t=TrainConfig(seed=seed,epochs=a.epochs)
-            checkpoint=train_run(name,d,t,a.channels,root/name/f"seed-{seed}",device)
+            run_dir=root/name/f"seed-{seed}"
+            checkpoint=run_dir/"model.pt"
+            if a.resume and checkpoint.exists():
+                _,saved,_=load_checkpoint(checkpoint)
+                expected=data_settings(d)
+                if name=="no_outage":
+                    expected["outage_prob"]=0.
+                if (saved["model_name"]!=name or saved["data_config"]!=expected
+                    or saved["model_config"]["channels"]!=a.channels
+                    or saved["train_config"]["epochs"]!=a.epochs
+                    or saved["train_config"]["seed"]!=seed):
+                    raise ValueError(f"Cannot resume incompatible run: {checkpoint}")
+                print(f"Reusing completed {checkpoint}",flush=True)
+            else:
+                checkpoint=train_run(name,d,t,a.channels,run_dir,device)
             report=evaluate_run(checkpoint,device,rates=a.rates,alpha=a.alpha,matched_calibration=a.matched_calibration)
             rows.extend(report["rows"])
             # Incremental outputs survive interrupted longer experiments.

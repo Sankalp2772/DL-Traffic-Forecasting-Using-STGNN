@@ -4,6 +4,7 @@ import pickle
 import random
 import urllib.request
 from dataclasses import dataclass
+from decimal import Decimal
 from pathlib import Path
 
 import numpy as np
@@ -15,7 +16,6 @@ from aeroflow_st.config import DataConfig
 
 METR_LA_MIRRORS = {
     "metr-la.h5": [
-        "https://huggingface.co/datasets/witgaw/METR-LA/resolve/main/metr-la.h5",
         "https://raw.githubusercontent.com/transpaper/GCNN/master/data/METR-LA_traffic_speed/metr-la.h5",
     ],
     "adj_mx.pkl": [
@@ -186,7 +186,9 @@ def build_dataloaders(cfg: DataConfig):
     ratios = (cfg.train_ratio, cfg.val_ratio, cfg.cal_ratio)
     if any(r <= 0 for r in ratios) or sum(ratios) >= 1 or not 0 <= cfg.outage_prob <= 1:
         raise ValueError("Invalid split ratios or outage probability")
-    cuts = [0, int(T*ratios[0]), int(T*sum(ratios[:2])), int(T*sum(ratios)), T]
+    # Decimal arithmetic keeps split boundaries identical across Python versions.
+    precise = [Decimal(str(r)) for r in ratios]
+    cuts = [0, *(int(T*sum(precise[:i])) for i in range(1,4)), T]
     valid = speed[:cuts[1]][valid_speed(speed[:cuts[1]])]
     if not valid.size or valid.std() < 1e-6:
         raise ValueError("Training data has insufficient valid speed variability")

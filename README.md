@@ -93,7 +93,7 @@ Each `runs/<source>/<model>/seed-<seed>/` contains:
 
 The experiment runner additionally writes `all_results.csv`, `summary.csv` (mean, standard deviation and count across seeds), and `experiment_config.json`. Choose a different output directory for independent experiments; reusing a run directory overwrites that run. Copy verified summary tables and plots into the report; large data, checkpoints and runs are git-ignored.
 
-**Benchmark results are pending actual METR-LA execution.** Never present smoke-test results, randomly generated values or architecture expectations as measured real-world performance.
+**A measured METR-LA persistence baseline is recorded in [results/README.md](results/README.md).** Full neural benchmark results are pending training. Never present smoke-test results, randomly generated values or architecture expectations as measured real-world performance.
 
 ## References
 
@@ -101,3 +101,11 @@ The experiment runner additionally writes `all_results.csv`, `summary.csv` (mean
 - Yu et al., Spatio-Temporal Graph Convolutional Networks, IJCAI 2018. https://doi.org/10.24963/ijcai.2018/505
 - Li et al., Diffusion Convolutional Recurrent Neural Network, ICLR 2018. https://arxiv.org/abs/1707.01926
 - Romano et al., Conformalized Quantile Regression, NeurIPS 2019. https://arxiv.org/abs/1905.03222
+
+### Export report figures and resume completed runs
+
+```bash
+python scripts/plot_results.py --results runs/metr-la/all_results.csv
+```
+
+Exports horizon-specific MAE, overall MAE/RMSE, disabled-sensor MAE, coverage, interval widths and interval scores where available. Curves summarize seeds; shading is ± one sample standard deviation when multiple seeds exist. Add `--resume` to the original experiments command to reuse compatible completed checkpoints after an interrupted multi-run sweep (not mid-epoch). Evaluation reports are fingerprinted against the exact checkpoint, so the dashboard ignores stale reports after retraining.
