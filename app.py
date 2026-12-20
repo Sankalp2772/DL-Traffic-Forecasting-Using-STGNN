@@ -1,152 +1,127 @@
+"""Dashboard for trained, versioned checkpoints and held-out test windows."""
 from pathlib import Path
-
+import json
+import altair as alt
 import numpy as np
 import pandas as pd
 import streamlit as st
 import torch
+from aeroflow_st.data import build_dataloaders
+from aeroflow_st.evaluate import outage_batch
+from aeroflow_st.pipeline import load_checkpoint,config_from_checkpoint,verify_data
 
-from aeroflow_st.data import compute_transition_matrices, seed_everything
-from aeroflow_st.losses import masked_mae_loss, masked_rmse_loss
-from aeroflow_st.models import AeroFlowST, LSTMBaseline, STGCNBaseline
+st.set_page_config(page_title="AeroFlow-ST | Traffic Forecasting",page_icon="🚦",layout="wide")
+st.title("AeroFlow-ST · Traffic forecasting")
+st.caption("Held-out speed forecasts, calibrated uncertainty, and sensor outage robustness")
+root=Path(st.sidebar.text_input("Experiment directory","runs"))
+paths=sorted(root.glob("*/*/seed-*/model.pt"))
+if not paths:
+    st.info("No trained checkpoints found. Train a model and run evaluation before opening the dashboard.")
+    st.code("python scripts/experiments.py --models persistence lstm stgcn aeroflow --seeds 42 --epochs 35\nstreamlit run app.py",language="bash")
+    st.stop()
 
-st.set_page_config(
-    page_title="AeroFlow-ST | Traffic Forecasting",
-    page_icon="🚦",
-    layout="wide",
-)
+source=st.sidebar.selectbox("Dataset",sorted({p.parts[-4] for p in paths}))
+choices=[p for p in paths if p.parts[-4]==source]
+preferred=next((i for i,p in enumerate(choices) if p.parts[-3]=="aeroflow"),0)
+checkpoint=st.sidebar.selectbox("Trained model / seed",choices,index=preferred,format_func=lambda p:f"{p.parts[-3]} · {p.parts[-2]}")
+datadir=st.sidebar.text_input("METR-LA data directory","data/metr-la")
+if source=="synthetic":
+    st.warning("Synthetic fixture: trained on simulated traffic for pipeline testing. These are NOT METR-LA benchmark results.")
 
+@st.cache_resource(show_spinner="Loading trained model and verifying dataset…")
+def resources(path,mtime,data_dir):
+    torch.set_num_threads(2)
+    model,ckpt,prob=load_checkpoint(path)
+    bundle=build_dataloaders(config_from_checkpoint(ckpt,data_dir))
+    verify_data(bundle,ckpt)
+    return model,ckpt,prob,bundle
 
-@st.cache_resource
-def load_models_and_graph(num_nodes: int = 24, seq_len: int = 12, horizon: int = 12):
-    seed_everything(42)
-    # Build a synthetic highway ring + cross-links adjacency matrix
-    adj = np.eye(num_nodes, dtype=np.float32)
-    for i in range(num_nodes):
-        adj[i, (i + 1) % num_nodes] = 0.8
-        adj[(i + 1) % num_nodes, i] = 0.6
-        if i % 4 == 0:
-            adj[i, (i + 4) % num_nodes] = 0.4
+try:
+    model,ckpt,prob,bundle=resources(str(checkpoint),checkpoint.stat().st_mtime_ns,datadir)
+except Exception as exc:
+    st.error(f"Unable to load verified model/data: {exc}")
+    st.stop()
 
-    p_fwd, p_bwd = compute_transition_matrices(adj)
-
-    aeroflow = AeroFlowST(num_nodes=num_nodes, in_features=4, channels=32, horizon=horizon)
-    stgcn = STGCNBaseline(in_features=4, channels=32, seq_len=seq_len, horizon=horizon)
-    lstm = LSTMBaseline(in_features=4, hidden_dim=32, horizon=horizon)
-
-    aeroflow.eval()
-    stgcn.eval()
-    lstm.eval()
-    return aeroflow, stgcn, lstm, p_fwd, p_bwd, adj
-
-
-def generate_synthetic_window(num_nodes: int = 24, seq_len: int = 12, horizon: int = 12, outage_rate: float = 0.0, seed: int = 42):
-    rng = np.random.default_rng(seed)
-    total_t = seq_len + horizon
-    t = np.linspace(0, 2 * np.pi, total_t)
-    # Base speed ~ 55 mph with rush-hour wave + sensor-specific phase
-    speeds = np.zeros((total_t, num_nodes), dtype=np.float32)
-    for n in range(num_nodes):
-        phase = n * 0.25
-        speeds[:, n] = 55.0 - 15.0 * np.sin(t + phase) + rng.normal(0, 1.5, size=total_t)
-    speeds = np.clip(speeds, 5.0, 75.0)
-
-    x_raw = speeds[:seq_len].copy()
-    y_raw = speeds[seq_len:].copy()
-    x_mask = np.ones_like(x_raw, dtype=np.float32)
-    y_mask = np.ones_like(y_raw, dtype=np.float32)
-
-    if outage_rate > 0.0:
-        drop = (rng.random(num_nodes) < outage_rate).astype(np.float32)
-        x_mask = x_mask * (1.0 - drop[None, :])
-        x_raw = x_raw * x_mask
-
-    mean, std = 50.0, 12.0
-    x_norm = np.where(x_mask > 0, (x_raw - mean) / std, 0.0).astype(np.float32)
-    tod = (np.arange(seq_len) % 288) / 288.0 * 2.0 * np.pi
-    tod_s = np.broadcast_to(np.sin(tod)[:, None], (seq_len, num_nodes)).astype(np.float32)
-    tod_c = np.broadcast_to(np.cos(tod)[:, None], (seq_len, num_nodes)).astype(np.float32)
-
-    x_feat = np.stack([x_norm, x_mask, tod_s, tod_c], axis=-1)
-    return (
-        torch.from_numpy(x_feat).unsqueeze(0),
-        torch.from_numpy(y_raw).unsqueeze(0),
-        torch.from_numpy(y_mask).unsqueeze(0),
-        speeds[:seq_len],
-    )
-
-
-st.title("🚦 AeroFlow-ST: Spatio-Temporal Graph Neural Network")
-st.caption("Probabilistic Traffic Forecasting with Bidirectional + Adaptive Diffusion & Conformal Calibration")
-
-with st.sidebar:
-    st.header("Simulation Controls")
-    sensor_id = st.slider("Target Road Sensor ID", min_value=0, max_value=23, value=4)
-    outage_rate = st.slider("Sensor Outage Rate (%)", min_value=0, max_value=40, value=10, step=5) / 100.0
-    conformal_margin = st.slider("Conformal Margin (mph)", min_value=0.0, max_value=10.0, value=3.5, step=0.5)
-    window_seed = st.number_input("Traffic Window Seed", min_value=1, max_value=999, value=42)
-
-    st.divider()
-    st.markdown("**Backend**: `aeroflow_st`")
-    ckpt_dir = Path("checkpoints")
-    if ckpt_dir.exists() and list(ckpt_dir.glob("*.pt")):
-        st.success(f"Checkpoints found: {len(list(ckpt_dir.glob('*.pt')))}")
-    else:
-        st.info("Running in live synthetic-graph demo mode (no checkpoint required).")
-
-aeroflow, stgcn, lstm, p_fwd, p_bwd, adj = load_models_and_graph()
-x, y, mask, hist_speeds = generate_synthetic_window(outage_rate=outage_rate, seed=int(window_seed))
-
+ds=bundle.test.dataset
+window=st.sidebar.slider("Test window",0,len(ds)-1,0) if len(ds)>1 else 0
+sensor=st.sidebar.selectbox("Sensor ID",bundle.sensor_ids)
+node=bundle.sensor_ids.index(sensor)
+rate=st.sidebar.select_slider("Simulated input outage",options=[0.,.1,.2,.3],format_func=lambda r:f"{r:.0%}")
+protocol=st.sidebar.selectbox("Calibration protocol",["Clean calibration → outage test","Matched outage calibration"])
+file_name="evaluation.json" if protocol.startswith("Clean") else "evaluation_matched.json"
+report_path=checkpoint.parent/file_name
+report=json.loads(report_path.read_text()) if report_path.exists() else None
+margin=None
+if report is not None and report["source"]==source:
+    margin=report["margins"].get(str(rate))
+    if prob and margin is None and protocol.startswith("Clean"):
+        margin=report.get("clean_margin")
+else:
+    st.caption("No matching evaluation report yet. Window forecasts use trained weights; calibrated intervals and test-wide metrics require evaluation.")
+x,y,mask=ds[window]
+t=int(ds.starts[window])
+rng=torch.Generator().manual_seed(12345+window)
+x,dropped=outage_batch(x.unsqueeze(0),rate,rng)
 with torch.no_grad():
-    q_preds = aeroflow(x, p_fwd, p_bwd)  # (1, 12, 24, 3)
-    stgcn_preds = stgcn(x, p_fwd, p_bwd)  # (1, 12, 24)
-    lstm_preds = lstm(x)  # (1, 12, 24)
+    out=model(x,bundle.p_fwd,bundle.p_bwd)[0].cpu().numpy()
+point=out[...,1] if prob else out
+future=bundle.timestamps[t:t+ds.horizon]
+past=bundle.timestamps[t-ds.seq_len:t]
+obs=x[0,:,node,0].numpy()*bundle.std+bundle.mean
+obs=np.where(x[0,:,node,1].numpy()>.5,obs,np.nan)
+truth=np.where(mask[:,node].numpy()>.5,y[:,node].numpy(),np.nan)
+st.subheader(f"Sensor {sensor} — {future[0]}")
+if bool(dropped[0,0,node]):
+    st.warning("Selected sensor's historical speed readings are deliberately unavailable in this simulation.")
+st.caption(f"Historical inputs: {ds.seq_len*5} min · Forecast: {ds.horizon*5} min · "
+           f"Model: {ckpt['model_name']} · {ckpt['parameters']:,} trainable parameters")
+c1,c2,c3=st.columns(3)
+valid=np.isfinite(truth)
+c1.metric("Window MAE",f"{np.mean(np.abs(point[:,node][valid]-truth[valid])):.2f} mph" if valid.any() else "N/A")
+c2.metric("Simulated sensors dropped",f"{int(dropped.sum())} / {len(bundle.sensor_ids)}")
+c3.metric("Interval",f"{1-report['alpha']:.0%} target coverage" if prob and margin is not None else "Raw Q10–Q90" if prob else "Point only")
+history=pd.DataFrame({"time":past,"speed":obs,"series":"Observed input"})
+pred=pd.DataFrame({"time":future,"speed":point[:,node],"series":"Forecast median" if prob else "Forecast"})
+actual=pd.DataFrame({"time":future,"speed":truth,"series":"Held-out ground truth"})
+lines=pd.concat([history,pred,actual],ignore_index=True)
+line=alt.Chart(lines).mark_line(point=True).encode(x="time:T",y=alt.Y("speed:Q",title="Speed (mph)",scale=alt.Scale(zero=False)),
+    color="series:N",tooltip=["time:T","series:N","speed:Q"])
+if prob:
+    m=np.asarray(margin if margin is not None else np.zeros(ds.horizon))
+    bands=pd.DataFrame({"time":future,"lo":out[:,node,0]-m,"hi":out[:,node,2]+m})
+    band=alt.Chart(bands).mark_area(opacity=.22,color="#2563eb").encode(x="time:T",y=alt.Y("lo:Q",title="Speed (mph)",scale=alt.Scale(zero=False)),y2="hi:Q")
+    st.altair_chart((band+line).interactive(),use_container_width=True)
+    st.caption("Prediction interval uses held-out calibration margins when available. Coverage is empirical, not guaranteed for correlated traffic or changed outage conditions.")
+else:
+    st.altair_chart(line.interactive(),use_container_width=True)
 
-    # Scale model outputs around realistic speed range for untrained demo weights
-    q_med = 50.0 + q_preds[..., 1] * 5.0
-    q_lo = q_med - torch.abs(q_preds[..., 0] * 3.0) - conformal_margin
-    q_hi = q_med + torch.abs(q_preds[..., 2] * 3.0) + conformal_margin
-    stgcn_scaled = 50.0 + stgcn_preds * 5.0
-    lstm_scaled = 50.0 + lstm_preds * 5.0
+st.subheader("Held-out test performance")
+comparison=[]
+for other in choices:
+    if other.parts[-2]!=checkpoint.parts[-2]:
+        continue
+    rp=other.parent/file_name
+    mp=other.parent/"metadata.json"
+    if rp.exists() and mp.exists():
+        md=json.loads(mp.read_text())
+        rr=json.loads(rp.read_text())
+        if (report is not None and rr["source"]==source and rr["alpha"]==report["alpha"]
+                and rr["seed"]==report["seed"] and md["data_metadata"]==ckpt["data_metadata"]):
+            comparison.extend(rr["rows"])
+if comparison:
+    results=pd.DataFrame(comparison)
+    st.line_chart(results.pivot_table(index="outage_rate",columns="model",values="overall_mae"),x_label="Outage fraction",y_label="Test MAE (mph)")
+    current=results[np.isclose(results.outage_rate,rate)]
+    columns=[c for c in ["model","overall_mae","overall_rmse","mae_15m","mae_30m","mae_60m",
+                          "outage_only_overall_mae","overall_picp","overall_mpiw"] if c in current]
+    st.dataframe(current[columns],hide_index=True,use_container_width=True)
+else:
+    st.info("Run evaluation for this checkpoint to display test-wide results. Compare models trained on matching data, seed and protocol.")
 
-mae_af = masked_mae_loss(q_med, y, mask).item()
-rmse_af = masked_rmse_loss(q_med, y, mask).item()
-mae_stgcn = masked_mae_loss(stgcn_scaled, y, mask).item()
-mae_lstm = masked_mae_loss(lstm_scaled, y, mask).item()
-picp = (((y >= q_lo) & (y <= q_hi) & (mask > 0.5)).float().sum() / (mask.sum() + 1e-8)).item() * 100.0
-
-col1, col2, col3, col4 = st.columns(4)
-col1.metric("AeroFlow-ST MAE", f"{mae_af:.2f} mph", delta=f"{mae_af - mae_lstm:.2f} vs LSTM", delta_color="inverse")
-col2.metric("AeroFlow-ST RMSE", f"{rmse_af:.2f} mph")
-col3.metric("Conformal Coverage (PICP)", f"{picp:.1f}%")
-col4.metric("Active Outage Rate", f"{outage_rate * 100:.0f}%")
-
-st.subheader(f"60-Minute Forecast — Sensor #{sensor_id}")
-horizons = [f"+{(i + 1) * 5}m" for i in range(12)]
-df_chart = pd.DataFrame(
-    {
-        "Horizon": horizons,
-        "Ground Truth (mph)": y[0, :, sensor_id].numpy(),
-        "AeroFlow-ST (Q50)": q_med[0, :, sensor_id].numpy(),
-        "STGCN Baseline": stgcn_scaled[0, :, sensor_id].numpy(),
-        "LSTM Baseline": lstm_scaled[0, :, sensor_id].numpy(),
-        "Lower Bound (Q10 - CQR)": q_lo[0, :, sensor_id].numpy(),
-        "Upper Bound (Q90 + CQR)": q_hi[0, :, sensor_id].numpy(),
-    }
-).set_index("Horizon")
-
-st.line_chart(df_chart[["Ground Truth (mph)", "AeroFlow-ST (Q50)", "STGCN Baseline", "LSTM Baseline"]])
-
-left, right = st.columns(2)
-with left:
-    st.subheader("Conformal Prediction Interval")
-    st.area_chart(df_chart[["Lower Bound (Q10 - CQR)", "AeroFlow-ST (Q50)", "Upper Bound (Q90 + CQR)"]])
-
-with right:
-    st.subheader("Model Comparison (All Sensors)")
-    comp_df = pd.DataFrame(
-        {
-            "Model": ["AeroFlow-ST", "STGCN Baseline", "LSTM Baseline"],
-            "MAE (mph)": [mae_af, mae_stgcn, mae_lstm],
-        }
-    ).set_index("Model")
-    st.bar_chart(comp_df)
+hist=checkpoint.parent/"history.csv"
+if hist.exists():
+    df=pd.read_csv(hist)
+    if len(df):
+        st.subheader("Training history")
+        st.line_chart(df.set_index("epoch")[["train_loss","val_loss"]])
+        st.caption("AeroFlow-ST optimizes pinball loss; point baselines optimize MAE. Loss magnitudes across objectives are not directly comparable.")

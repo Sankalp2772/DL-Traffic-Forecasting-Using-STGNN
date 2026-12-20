@@ -1,0 +1,26 @@
+name: CPU tests
+on:
+  push:
+  pull_request:
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install torch --index-url https://download.pytorch.org/whl/cpu
+      - run: pip install -r requirements.txt
+      - run: python -m pytest -q
+        env:
+          OMP_NUM_THREADS: "1"
+          OPENBLAS_NUM_THREADS: "1"
+      - run: python scripts/experiments.py --source synthetic --models persistence lstm stgcn aeroflow --seeds 42 --epochs 1 --channels 8 --batch-size 32 --synthetic-steps 500 --synthetic-nodes 5 --rates 0 .3
+      - uses: actions/upload-artifact@v4
+        with:
+          name: synthetic-smoke-metrics
+          path: |
+            runs/synthetic/all_results.csv
+            runs/synthetic/summary.csv

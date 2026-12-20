@@ -8,3 +8,6 @@ data/
 *.pt
 *.h5
 *.pkl
+
+runs/
+*.part
